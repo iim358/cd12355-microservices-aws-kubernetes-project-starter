@@ -1,131 +1,90 @@
-# Coworking Space Service Extension
-The Coworking Space Service is a set of APIs that enables users to request one-time tokens and administrators to authorize access to a coworking space. This service follows a microservice pattern and the APIs are split into distinct services that can be deployed and managed independently of one another.
+# Coworking Space Analytics Microservice
 
-For this project, you are a DevOps engineer who will be collaborating with a team that is building an API for business analysts. The API provides business analysts basic analytics data on user activity in the service. The application they provide you functions as expected locally and you are expected to help build a pipeline to deploy it in Kubernetes.
+## Overview
 
-## Getting Started
+This project operationalizes a Python Flask analytics microservice using Docker, AWS CodeBuild, Amazon ECR, Amazon EKS, PostgreSQL, and CloudWatch Container Insights.
 
-### Dependencies
-#### Local Environment
-1. Python Environment - run Python 3.6+ applications and install Python dependencies via `pip`
-2. Docker CLI - build and run Docker images locally
-3. `kubectl` - run commands against a Kubernetes cluster
-4. `helm` - apply Helm Charts to a Kubernetes cluster
+## Architecture
 
-#### Remote Resources
-1. AWS CodeBuild - build Docker images remotely
-2. AWS ECR - host Docker images
-3. Kubernetes Environment with AWS EKS - run applications in k8s
-4. AWS CloudWatch - monitor activity and logs in EKS
-5. GitHub - pull and clone code
+GitHub -> AWS CodeBuild -> Amazon ECR -> Amazon EKS
 
-### Setup
-#### 1. Configure a Database
-Set up a Postgres database using a Helm Chart.
+The analytics application connects to PostgreSQL through an internal Kubernetes service, while CloudWatch collects application logs.
 
-1. Set up Bitnami Repo
-```bash
-helm repo add <REPO_NAME> https://charts.bitnami.com/bitnami
-```
+## CI/CD Pipeline
 
-2. Install PostgreSQL Helm Chart
-```
-helm install <SERVICE_NAME> <REPO_NAME>/postgresql
-```
+- GitHub pushes to the main branch automatically trigger AWS CodeBuild through a webhook.
+- CodeBuild uses buildspec.yaml to build ARM64 Docker images and push them to Amazon ECR.
+- Docker images use semantic versioning with the pattern 1.0.BUILD_NUMBER.
+- To release a new version, push application changes, verify the successful build, update the image tag in deployment/coworking.yaml, and apply the deployment.
 
-This should set up a Postgre deployment at `<SERVICE_NAME>-postgresql.default.svc.cluster.local` in your Kubernetes cluster. You can verify it by running `kubectl svc`
+## Database Configuration
 
-By default, it will create a username `postgres`. The password can be retrieved with the following command:
-```bash
-export POSTGRES_PASSWORD=$(kubectl get secret --namespace default <SERVICE_NAME>-postgresql -o jsonpath="{.data.postgres-password}" | base64 -d)
+PostgreSQL uses a Kubernetes Deployment, Service, PersistentVolume, and PersistentVolumeClaim.
 
-echo $POSTGRES_PASSWORD
-```
+For a fresh environment, create the database secret and deploy PostgreSQL:
 
-<sup><sub>* The instructions are adapted from [Bitnami's PostgreSQL Helm Chart](https://artifacthub.io/packages/helm/bitnami/postgresql).</sub></sup>
+    export DB_PASSWORD=$(openssl rand -hex 24)
+    sed "s/REPLACE_AT_DEPLOYMENT/$DB_PASSWORD/" deployment/secret.yaml | kubectl create -f -
+    kubectl apply -f deployment/database/
+    kubectl rollout status deployment/postgresql
 
-3. Test Database Connection
-The database is accessible within the cluster. This means that when you will have some issues connecting to it via your local environment. You can either connect to a pod that has access to the cluster _or_ connect remotely via [`Port Forwarding`](https://kubernetes.io/docs/tasks/access-application-cluster/port-forward-access-application-cluster/)
+Initialize the database using the SQL files in the db directory in numerical order.
 
-* Connecting Via Port Forwarding
-```bash
-kubectl port-forward --namespace default svc/<SERVICE_NAME>-postgresql 5432:5432 &
-    PGPASSWORD="$POSTGRES_PASSWORD" psql --host 127.0.0.1 -U postgres -d postgres -p 5432
-```
+    for file in db/1_create_tables.sql db/2_seed_users.sql db/3_seed_tokens.sql
+    do
+      kubectl exec -i deployment/postgresql -- psql -U myuser -d mydatabase -v ON_ERROR_STOP=1 < "$file" || break
+    done
 
-* Connecting Via a Pod
-```bash
-kubectl exec -it <POD_NAME> bash
-PGPASSWORD="<PASSWORD HERE>" psql postgres://postgres@<SERVICE_NAME>:5432/postgres -c <COMMAND_HERE>
-```
+## Kubernetes Deployment
 
-4. Run Seed Files
-We will need to run the seed files in `db/` in order to create the tables and populate them with data.
+Non-sensitive environment variables are stored in a ConfigMap, while database passwords are injected through a separate Kubernetes Secret.
 
-```bash
-kubectl port-forward --namespace default svc/<SERVICE_NAME>-postgresql 5432:5432 &
-    PGPASSWORD="$POSTGRES_PASSWORD" psql --host 127.0.0.1 -U postgres -d postgres -p 5432 < <FILE_NAME.sql>
-```
+The secret manifest contains a placeholder and must not replace an existing database password.
 
-### 2. Running the Analytics Application Locally
-In the `analytics/` directory:
+Deploy and verify the analytics application:
 
-1. Install dependencies
-```bash
-pip install -r requirements.txt
-```
-2. Run the application (see below regarding environment variables)
-```bash
-<ENV_VARS> python app.py
-```
+    kubectl apply -f deployment/configmap.yaml
+    kubectl apply -f deployment/coworking.yaml
+    kubectl rollout status deployment/coworking
+    kubectl get pods
+    kubectl get svc
 
-There are multiple ways to set environment variables in a command. They can be set per session by running `export KEY=VAL` in the command line or they can be prepended into your command.
+The demonstration uses node-local storage, so node affinity must be updated for a new cluster and durable managed storage is recommended for production.
 
-* `DB_USERNAME`
-* `DB_PASSWORD`
-* `DB_HOST` (defaults to `127.0.0.1`)
-* `DB_PORT` (defaults to `5432`)
-* `DB_NAME` (defaults to `postgres`)
+## Application Verification
 
-If we set the environment variables by prepending them, it would look like the following:
-```bash
-DB_USERNAME=username_here DB_PASSWORD=password_here python app.py
-```
-The benefit here is that it's explicitly set. However, note that the `DB_PASSWORD` value is now recorded in the session's history in plaintext. There are several ways to work around this including setting environment variables in a file and sourcing them in a terminal session.
+The ClusterIP service keeps the analytics application internal and supports local validation through port forwarding.
 
-3. Verifying The Application
-* Generate report for check-ins grouped by dates
-`curl <BASE_URL>/api/reports/daily_usage`
+    kubectl port-forward svc/coworking 5154:5153
 
-* Generate report for check-ins grouped by users
-`curl <BASE_URL>/api/reports/user_visits`
+Available endpoints:
 
-## Project Instructions
-1. Set up a Postgres database with a Helm Chart
-2. Create a `Dockerfile` for the Python application. Use a base image that is Python-based.
-3. Write a simple build pipeline with AWS CodeBuild to build and push a Docker image into AWS ECR
-4. Create a service and deployment using Kubernetes configuration files to deploy the application
-5. Check AWS CloudWatch for application logs
+- /health_check
+- /readiness_check
+- /api/reports/daily_usage
+- /api/reports/user_visits
 
-### Deliverables
-1. `Dockerfile`
-2. Screenshot of AWS CodeBuild pipeline
-3. Screenshot of AWS ECR repository for the application's repository
-4. Screenshot of `kubectl get svc`
-5. Screenshot of `kubectl get pods`
-6. Screenshot of `kubectl describe svc <DATABASE_SERVICE_NAME>`
-7. Screenshot of `kubectl describe deployment <SERVICE_NAME>`
-8. All Kubernetes config files used for deployment (ie YAML files)
-9. Screenshot of AWS CloudWatch logs for the application
-10. `README.md` file in your solution that serves as documentation for your user to detail how your deployment process works and how the user can deploy changes. The details should not simply rehash what you have done on a step by step basis. Instead, it should help an experienced software developer understand the technologies and tools in the build and deploy process as well as provide them insight into how they would release new builds.
+## Monitoring
 
+CloudWatch Container Insights collects application logs, periodic analytics reports, and health and readiness check results.
 
-### Stand Out Suggestions
-Please provide up to 3 sentences for each suggestion. Additional content in your submission from the standout suggestions do _not_ impact the length of your total submission.
-1. Specify reasonable Memory and CPU allocation in the Kubernetes deployment configuration
-2. In your README, specify what AWS instance type would be best used for the application? Why?
-3. In your README, provide your thoughts on how we can save on costs?
+Log group:
 
-### Best Practices
-* Dockerfile uses an appropriate base image for the application being deployed. Complex commands in the Dockerfile include a comment describing what it is doing.
-* The Docker images use semantic versioning with three numbers separated by dots, e.g. `1.2.1` and  versioning is visible in the  screenshot. See [Semantic Versioning](https://semver.org/) for more details.
+    /aws/containerinsights/udacity-eks-cluster/application
+
+## Stand-Out Suggestions
+
+### Resource Allocation
+
+The analytics deployment requests 100m CPU and 128Mi memory, with limits of 500m CPU and 256Mi memory.
+These allocations provide an initial baseline that can be adjusted using observed resource utilization.
+
+### Recommended EC2 Instance
+
+A t4g.medium Graviton instance is suitable for this lightweight ARM64 demonstration workload.
+A non-burstable Graviton instance should be evaluated through load testing for sustained production traffic.
+
+### Cost Optimization
+
+Costs can be reduced through resource right-sizing, internal services, controlled log retention, and image lifecycle policies.
+Unused EKS clusters, worker nodes, and demonstration resources should be deleted after validation.
